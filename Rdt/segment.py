@@ -45,7 +45,31 @@ def checksum(data):
     Running this over a whole datagram exactly as received, checksum field
     included, gives zero if and only if nothing changed in transit.
     """
-    raise NotImplementedError
+
+    checksum=0 #will hold the sum of the 16-bit words
+    data_length=len(data)
+
+    if data_length%2!=0: #if the data length is odd, pad with a zero byte
+        data+=b'\x00'
+
+    for i in range(0,len(data),2): #iterate through the data bytes and sum the 16-bit words
+        word=data[i:i+2] #get the two bytes
+
+        #convert the two bytes to a 16-bit big endian integer
+        word=int.from_bytes(word,byteorder='big')
+        checksum+=word
+
+    #fold the carries back into the sum
+    carry_bit=checksum>>16 #get the carry bits by shifting
+    while carry_bit>0:
+        checksum=(checksum&0xFFFF)+carry_bit #add the carry bits back into the sum
+        carry_bit=checksum>>16 #get the new carry bits
+
+    #get the one's complement of the sum
+    checksum=~(checksum)&0xFFFF 
+
+    
+    return checksum
 
 
 class RDTSegment:
@@ -98,7 +122,28 @@ class RDTSegment:
         a damaged length field is a corruption, and the two are otherwise
         indistinguishable.
         """
-        raise NotImplementedError
+
+        #checks for a corrupt datagram
+
+        #first check - checksum
+        checksum_value=checksum(data) #calculate the checksum of the data
+        if checksum_value!=0: #if the checksum is not zero, return checksum
+            return "checksum"
+
+        #second check - see if any reserved flag bit is set
+        flags=data[8] #get the flags byte from the data
+        if flags&FLAG_RESERVED!=0: #if any reserved flag bit is set, return flags
+            return "flags"
+
+        #third check - see if the length field equals len(data) - 16
+        data_length=len(data)-16 #get the length of the data
+        length_field=struct.unpack("!H",data[14:16])[0]
+        if data_length!=length_field:
+            return "length" #if the length field does not equal len(data) - 16, return length
+
+        return None #if all checks pass, return None
+       
+
 
     @property
     def isAck(self):
@@ -141,6 +186,8 @@ def inWindow(x, base, n):
     space. Comparing sequence numbers with < instead gives the right answer
     only while the space is large enough never to wrap.
     """
+    
+    
     raise NotImplementedError
 
 
@@ -300,8 +347,19 @@ class RdtBuffer:
         Follow putNext: take the Condition, wait_for the state you need, change
         it, notify_all, release.
         """
-        raise NotImplementedError
 
+
+        with self.cv: #acquire the condition lock
+            self.cv.wait_for(lambda: self.next - self.base > 0 or self.closed, timeout) #wait until a segment is available, the buffer is closed or if 'timeout' seconds have passed
+            if self.next-self.base==0: #if there aren't any segments available return None (empty buffer)
+                return None
+            segment=self.slots[self.base%self.size] 
+            self.slots[self.base%self.size]=None #free up the segment's slot
+            self.base+=1 #increment the base
+            self.cv.notify_all() #wake up other waiting threads
+            return segment
+
+        
     def putSeqNum(self, seg, index):
         """Place a segment at a logical index that may be ahead of `base`.
 
