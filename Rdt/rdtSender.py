@@ -1,4 +1,5 @@
-# Name: <your full name> (<your student number>), <partner> (<their number>)
+# Name: <Paavan Randhawa> (<301614138>), 
+# <partner> (<their number>)
 """The sending half of the protocol: Go-Back-N and Selective Repeat.
 
 Stop-and-wait is Go-Back-N with a window of one, so build task 1 in a way that
@@ -62,7 +63,24 @@ class Sender:
         Cancelling a timer is then an assignment. The value is config.RTO_INIT
         and it does not change; measuring the path is the bonus.
         """
-        raise NotImplementedError
+
+        #buffer which stores outgoing segments that have been transmitted but haven't been acknowledged yet
+        self.buffer=RdtBuffer(config.WINDOW) 
+
+        #store the udp socket used to send/receive datagrams
+        self.sock=sock
+
+        #store receiver's address (ip address + port)
+        self.channelAddr=channelAddr
+
+        #store the protocol (go back n or selective repeat)
+        self.protocol=protocol
+
+        #create a lock to protect timer deadlines
+        self.lock=threading.Lock()
+
+        #store the retransmission deadline 
+        self.deadline=None
 
     def start(self):
         """Start the network thread.
@@ -79,6 +97,8 @@ class Sender:
 
         Do the socket call outside the buffer's Condition, never inside it.
         """
+
+        
         raise NotImplementedError
 
     def send(self, payload):
@@ -92,7 +112,30 @@ class Sender:
         reopen it, because there is nothing left to acknowledge. After
         config.PERSIST seconds, transmit anyway.
         """
-        raise NotImplementedError
+
+        next_sequence_number=segment.mask(self.buffer.next) #get the next sequence number
+        data_segment=RDTSegment(seqNum=next_sequence_number,payload=payload) #create a new RDT segment to send
+
+        #add the segment to the buffer
+        self.buffer.putNext(data_segment)
+
+        #transmit the segment
+        data=data_segment.pack()
+        destination=self.channelAddr
+        self.sock.sendto(data,destination)
+
+        #emit tracesend so we can record the transmission
+        segment.traceSend(data_segment,self.buffer.base,self.buffer.next,config.WINDOW)
+
+        #start the timer
+        with self.lock: #protect the timer with a lock
+            self.deadline = time.monotonic() + config.RTO_INIT
+
+        return True
+
+
+
+
 
     def close(self):
         """Wait for every segment to be acknowledged, then take the connection
