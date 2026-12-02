@@ -130,6 +130,9 @@ class RDTSegment:
         if checksum_value!=0: #if the checksum is not zero, return checksum
             return "checksum"
 
+        if len(data) < HEADER_LEN: # Make sure the full header is present before reading its fields
+            return "length"
+
         #second check - see if any reserved flag bit is set
         flags=data[8] #get the flags byte from the data
         if flags&FLAG_RESERVED!=0: #if any reserved flag bit is set, return flags
@@ -379,7 +382,19 @@ class RdtBuffer:
         rdtReceiver.py. Placing a segment at the wrong index is therefore not a
         local mistake: it delivers the file in the wrong order.
         """
-        raise NotImplementedError
+        with self.cv:
+            if not (self.base <= index < self.base + self.size):
+                return False # The index is outside the current buffer range
+
+            slot = index % self.size
+            if self.slots[slot] is not None:
+                return False # This slot already contains a segment
+
+            self.slots[slot] = seg
+            if index + 1 > self.next:
+                self.next = index + 1
+            self.cv.notify_all()
+            return True
 
     def markAcked(self, index):
         """Flag the segment at `index`, then slide base past a run of acked slots.
@@ -400,8 +415,28 @@ class RdtBuffer:
         which is why one call can free several slots and wake an application
         thread that has been blocked in putNext.
         """
-        raise NotImplementedError
+        with self.cv:
+            if not (self.base <= index < self.next):
+                return False
 
+            slot = index % self.size
+            seg = self.slots[slot]
+            if seg is None:
+                return False
+
+            # Record the ACK even if an earlier segment is still unacknowledged
+            seg.acked = True
+
+            # Free consecutive acknowledged segments, starting at base
+            while self.base < self.next:
+                base_slot_num = self.base % self.size
+                base_segment = self.slots[base_slot_num]
+                if base_segment is None or not base_segment.acked:
+                    break
+                self.slots[base_slot_num] = None
+                self.base += 1
+            self.cv.notify_all()
+            return True
 
 # ============================================================================
 # GIVEN - do not modify anything below this line.
