@@ -1,5 +1,6 @@
-# Name: <Paavan Randhawa> (<301614138r>), 
-# <partner> (<their number>)
+# Name: <Paavan Randhawa> (<301614138>), 
+#       <Samantha Gan>    (<301614044>),
+#       <partner> (<their number>)
 """The segment format, the checksum, the sequence space, and the shared buffer.
 
 Both of your programs import this module, which is why the seed lives here: it
