@@ -98,8 +98,62 @@ class Sender:
         Do the socket call outside the buffer's Condition, never inside it.
         """
 
-        
-        raise NotImplementedError
+        # Limit how long each socket read waits for a datagram
+        self.sock.settimeout(0.005)
+
+        def network_loop():
+            while True:
+                try:
+                    data, _address = self.sock.recvfrom(65535)
+                except socket.timeout:
+                    data = None  # Check the retransmission timer even without an ACK
+                except OSError:
+                    return
+
+                ack = None
+                if data is not None and RDTSegment.validate(data) is None:
+                    received = RDTSegment.unpack(data)
+                    if received.flags == segment.FLAG_ACK:
+                        ack = received
+
+                with self.lock:
+                    with self.buffer.cv:
+                        base = self.buffer.base
+                        next_seq = self.buffer.next
+
+                    # Handle a matching ACK before checking the timer
+                    if ack is not None:
+                        segment.traceRecv(ack, base, next_seq, config.WINDOW)
+                        if (
+                            self.deadline is not None
+                            and base < next_seq
+                            and ack.ackNum == segment.mask(base)
+                        ):
+                            if self.buffer.markAcked(base):
+                                self.deadline = None
+
+                    if self.deadline is None or time.monotonic() < self.deadline:
+                        continue
+
+                    # Retrieve the original segment without removing it
+                    pending = self.buffer.get(base)
+                    if pending is None:
+                        self.deadline = None
+                        continue
+
+                    segment.traceTimeout(pending.seqNum, base, next_seq)
+                    try:
+                        self.sock.sendto(pending.pack(), self.channelAddr)
+                    except OSError:
+                        self.deadline = None
+                        self.buffer.close()
+                        return
+
+                    segment.traceSend(pending, base, next_seq, config.WINDOW)
+                    self.deadline = time.monotonic() + config.RTO_INIT
+
+        threading.Thread(target=network_loop, daemon=True).start()
+
 
     def send(self, payload):
         """Hand one segment's worth of data to the protocol.
@@ -113,28 +167,26 @@ class Sender:
         config.PERSIST seconds, transmit anyway.
         """
 
-        next_sequence_number=segment.mask(self.buffer.next) #get the next sequence number
-        data_segment=RDTSegment(seqNum=next_sequence_number,payload=payload) #create a new RDT segment to send
+        with self.buffer.cv:
+            next_sequence_number = segment.mask(self.buffer.next)
+        data_segment = RDTSegment(seqNum=next_sequence_number, payload=payload)
 
-        #add the segment to the buffer
-        self.buffer.putNext(data_segment)
+        # Wait for buffer space before acquiring the sender lock.
+        if not self.buffer.putNext(data_segment):
+            return False
+        data = data_segment.pack()
 
-        #transmit the segment
-        data=data_segment.pack()
-        destination=self.channelAddr
-        self.sock.sendto(data,destination)
+        with self.lock:
+            self.sock.sendto(data, self.channelAddr)
 
-        #emit tracesend so we can record the transmission
-        segment.traceSend(data_segment,self.buffer.base,self.buffer.next,config.WINDOW)
+            with self.buffer.cv:
+                base = self.buffer.base
+                next_seq = self.buffer.next
 
-        #start the timer
-        with self.lock: #protect the timer with a lock
+            segment.traceSend(data_segment, base, next_seq, config.WINDOW)
             self.deadline = time.monotonic() + config.RTO_INIT
 
         return True
-
-
-
 
 
     def close(self):
