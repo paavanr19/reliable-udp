@@ -50,7 +50,24 @@ class Receiver:
         config.WINDOW until task 5 and segment.checkWindow(protocol) afterward.
         Go-Back-N never needs it: its receive window is one segment.
         """
-        raise NotImplementedError
+        if protocol == "sr":
+            raise NotImplementedError("Selective Repeat is in task 5")
+
+        self.sock = sock                  # UDP socket, already registered with the channel
+        self.channelAddr = channelAddr    # where every ACK is sent
+        self.protocol = protocol          # "gbn" or "sr"
+
+        # Holds segments that arrived in order but the application has not
+        # read yet. Its free space is the rcvWin we advertise.
+        self.buf = RdtBuffer(config.RCV_BUF)
+
+        # Receive-window width, only used by Selective Repeat (task 5).
+        self.window = config.WINDOW
+
+        # Logical index of the next segment receive() hands to the
+        # application. Only the application thread reads or writes it. It is
+        # used for the DELIVER trace, which must show unwrapped indices.
+        self.delivered = 0
 
     def start(self):
         """Start the network thread.
@@ -68,7 +85,93 @@ class Receiver:
         flow control in task 3 exists to prevent. Keep the socket call and the
         delivery outside the buffer's Condition and it stays survivable.
         """
-        raise NotImplementedError
+        self.sock.settimeout(0.05)
+        threading.Thread(target=self._networkLoop, daemon=True).start()
+
+    '''
+    Below are 3 helper functions:
+    - _newworkLoop(): network threads loop. reads datagram, checks with validate(), 
+                      frops bad ones, and passes valid segments to _handleGbn()
+    - _handleGbn(): applies Go-Back-N-Rules from task 2. accepts expected segement and ACKS it
+                    anything else is dropped and the last good segment is ACKed again
+    - _sendAck(): builds one ACK (ACK flag, mask() number and rcvWin), logs it, and sends
+                  to channel.
+    '''
+
+    def _networkLoop(self): #passes segments to _handleGbn
+        """Read, validate and handle datagrams until the socket is closed."""
+        while True:
+            try:
+                data, _addr = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue            # nothing arrived; go round again
+            except OSError:
+                return              # main() closed the socket: we are done
+
+            if not data:
+                continue            # empty datagram: not a segment
+
+            # 1. Validate before trusting any header field.
+            reason = RDTSegment.validate(data)
+            if reason is not None:
+                # The header may itself be damaged, so the seqNum we report is
+                # only a best guess, and -1 when the header is incomplete.
+                seq = RDTSegment.unpack(data).seqNum if len(data) >= segment.HEADER_LEN else -1
+                if reason == "checksum":
+                    segment.traceCorrupt(seq)
+                else:
+                    segment.traceDrop(seq, reason)
+                continue            # discard silently: no ACK for a bad segment
+
+            seg = RDTSegment.unpack(data)
+
+            # 2. Only data segments are handled here. A receiver never
+            #    receives ACKs, and FIN handling is task 4.
+            if seg.isAck or seg.isFin:
+                continue
+
+            self._handleGbn(seg)
+
+    def _handleGbn(self, seg): # What happens to a valid segment
+        """Go-Back-N receiver rules (a window of 1 in task 1 is the same thing).
+
+        Accept only the segment we expect next (rcvBase). Anything else is
+        discarded and the last in-order segment is acknowledged again, which is
+        what rescues the sender when an ACK was lost.
+        """
+        rcvBase = self.buf.firstEmpty()     # next index we have NOT received
+        segment.traceRecv(seg, rcvBase, rcvBase, self.buf.freeSlots())
+
+        # Sequence numbers on the wire are reduced into the sequence space,
+        # so compare against mask(rcvBase), never against rcvBase itself.
+        if seg.seqNum == segment.mask(rcvBase):
+            # The expected segment. putSeqNum returns False only if buffer is full because the application is reading slowly; then
+            # we must not accept it, and fall through to re-acknowledge.
+            if self.buf.putSeqNum(seg, rcvBase):
+                rcvBase += 1
+                self._sendAck(rcvBase - 1)
+                return
+
+        # Not the expected segment (a duplicate, or one that arrived out of order), or no room for it. Discard
+        segment.traceDrop(seg.seqNum, "window")
+
+        # Re-acknowledge the last in-order segment. If nothing has been
+        # received yet (rcvBase == 0), there is nothing to acknowledge and
+        # index -1 is not valid, so send no ACK at all.
+        if rcvBase > 0:
+            self._sendAck(rcvBase - 1)
+
+    def _sendAck(self, index): # sent to 2 places
+        """Acknowledge logical index `index`, advertising our free space."""
+        ack = RDTSegment(ackNum=segment.mask(index), flags=segment.FLAG_ACK,
+                         rcvWin=self.buf.freeSlots())
+        rcvBase = self.buf.firstEmpty()
+        segment.traceSend(ack, rcvBase, rcvBase, ack.rcvWin)
+        try:
+            self.sock.sendto(ack.pack(), self.channelAddr)
+        except OSError:
+            pass                    # socket closed during shutdown
+
 
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
@@ -77,7 +180,14 @@ class Receiver:
         has been handed over. Each segment must be returned exactly once, ever,
         however many times it arrives.
         """
-        raise NotImplementedError
+        # getNext() blocks until the segment at base is present, removes it,
+        # and returns None only after the buffer has been closed (task 4).
+        seg = self.buf.getNext()
+        if seg is None:
+            return None
+        segment.traceDeliver(self.delivered, seg.length)
+        self.delivered += 1
+        return seg.payload
 
     def waitClosed(self):
         """Block until the connection has been taken down, and report whether
@@ -88,6 +198,8 @@ class Receiver:
         left to answer. Wait a bounded time, answer any further FIN, and only
         then return.
         """
+        # Task 4. Until then main() never calls this: receive() only returns
+        # None after a FIN closes the buffer.
         raise NotImplementedError
 
 
