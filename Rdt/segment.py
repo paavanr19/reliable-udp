@@ -1,6 +1,4 @@
-# Name: <Paavan Randhawa> (<301614138>), 
-#       <Samantha Gan>    (<301614044>),
-#       <partner> (<their number>)
+# Name: <Paavan Randhawa> (<301614138>), <Yongxi Yang> (<301576062>), <Samantha Gan> (<301614044>)
 """The segment format, the checksum, the sequence space, and the shared buffer.
 
 Both of your programs import this module, which is why the seed lives here: it
@@ -139,9 +137,9 @@ class RDTSegment:
         if flags&FLAG_RESERVED!=0: #if any reserved flag bit is set, return flags
             return "flags"
 
-        #third check - see if the length field equals len(data) - 16
-        data_length=len(data)-16 #get the length of the data
-        length_field=struct.unpack("!H",data[14:16])[0]
+        #third check - see if the length field equals len(data) - HEADER_LEN
+        data_length=len(data)-HEADER_LEN #get the length of the data
+        length_field=struct.unpack("!H",data[14:HEADER_LEN])[0]
         if data_length!=length_field:
             return "length" #if the length field does not equal len(data) - 16, return length
 
