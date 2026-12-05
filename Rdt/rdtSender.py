@@ -26,6 +26,12 @@ class Sender:
     thread you start in start() owns the socket, receives acknowledgements and
     runs the retransmission timers. They share the window, so decide which lock
     protects which variable and write it down here -- you will be asked.
+
+        Locks:
+      - self.buffer.cv (the buffer's Condition) protects slots, base and next
+      - self.lock protects self.deadline and self.window. Both threads read and change them
+      - send() calls putNext before taking self.lock, so the network thread
+        can still process ACKs while send() waits for room
     """
 
     def __init__(self, sock, channelAddr, protocol):
@@ -78,11 +84,14 @@ class Sender:
         #store the protocol (go back n or selective repeat)
         self.protocol=protocol
 
-        #create a lock to protect timer deadlines
+        #create a lock to protect timer deadline and the window
         self.lock=threading.Lock()
 
         #store the retransmission deadline 
         self.deadline=None
+
+        #current usable window: min(WINDOW, receiver's rcvWin). protected by self.lock
+        self.window=config.WINDOW 
 
     def start(self):
         """Start the network thread.
@@ -125,7 +134,10 @@ class Sender:
 
                     # Go Back N's are cumulative - "ACK n" means every segment up to n arrived
                     if ack is not None: #if we received an ACK, mark the corresponding segment as acknowledged and update the deadline if necessary
-                        segment.traceRecv(ack, base, next_seq, config.WINDOW)
+
+                        self.window=min(config.WINDOW,ack.rcvWin) #update the window size based on the receiver's advertised window
+                        self.buffer.setLimit(self.window) #update the buffer's limit based on the receiver's advertised window
+                        segment.traceRecv(ack, base, next_seq, self.window)
 
                         #check how many places past base this ACK is
                         offset=(ack.ackNum - segment.mask(base)) % segment.space()
@@ -155,7 +167,7 @@ class Sender:
                     segment.traceTimeout(segment.mask(base),base,next_seq) #trace the timeout for the oldest unACKed segment
                     for i in range(base,next_seq):
                         pending=self.buffer.get(i)
-                        if pending is None: #if the segment has already been acknowledged, skip it
+                        if pending is None: #safety check: skip if the slot is empty
                             continue
                         try: #send the segment to the receiver
                             self.sock.sendto(pending.pack(),self.channelAddr)
@@ -163,7 +175,7 @@ class Sender:
                             self.deadline=None
                             self.buffer.close()
                             return
-                        segment.traceSend(pending,base,next_seq,config.WINDOW) #trace the segment being sent
+                        segment.traceSend(pending,base,next_seq,self.window) #trace the segment being sent
 
                     #start a fresh timer after resending
                     self.deadline=time.monotonic()+config.RTO_INIT
@@ -187,9 +199,16 @@ class Sender:
             next_sequence_number = segment.mask(self.buffer.next)
         data_segment = RDTSegment(seqNum=next_sequence_number, payload=payload)
 
-        # Wait for buffer space before acquiring the sender lock.
-        if not self.buffer.putNext(data_segment):
-            return False
+        # wait for room in our window, but only PERSIST seconds at a time
+        while not self.buffer.putNext(data_segment, timeout=config.PERSIST):
+            if self.buffer.closed: #buffer closed, transfer failed
+                return False
+            if self.buffer.outstanding() == 0: #if the receiver's window is zero and nothing is outstanding, send anyway after PERSIST seconds
+                #window is 0 and nothing is out, so no ACK will ever come to reopen it
+                #send one segment anyway (the probe) - its ACK will tell us the real window (rcvWin)
+                self.buffer.putNext(data_segment, force=True) #put the segment in the buffer so it can be sent
+                break
+
         data = data_segment.pack()
 
         with self.lock:
@@ -200,7 +219,7 @@ class Sender:
                 base = self.buffer.base
                 next_seq = self.buffer.next
 
-            segment.traceSend(data_segment, base, next_seq, config.WINDOW)
+            segment.traceSend(data_segment, base, next_seq, self.window)
 
             #go back n uses a single timer for the oldest unACKed segment (base)
             #if a timer is already running, it's timing an older segment, so don't reset it

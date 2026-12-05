@@ -44,12 +44,3 @@
 - `_sendAck(index)`: builds one ACK (ACK flag, `mask(index)`, `rcvWin`), logs it, and sends it.
 - `receive()`: gives the application the next in-order payload using `getNext()`, and logs DELIVER.
 
-# Task 2 — Go-Back-N sender (Paavan)
-
-- **Window:** WINDOW = 4. The buffer has 4 slots, so `putNext` lets up to 4 segments be out before `send()` blocks. No buffer changes needed.
-- **One timer:** `self.deadline` times the oldest unACKed segment (base).
-  - `send()` only starts it if none is running, so new segments don't reset it.
-  - When an ACK moves base: restart it if segments are still out, stop it (None) if none are.
-- **Cumulative ACKs:** "ACK n" means everything up to n arrived. We work out `offset = (ackNum - mask(base)) % space()` and, if the ACK is for a segment still out, call `markAcked` on every index from base to n. Old ACKs are ignored.
-- **Timeout:** log TIMEOUT once, resend every segment in [base, next) in order, restart the timer once.
-- **Tested:** 20 kB file on loss, reorder and hostile: identical, both exit 0. Each TIMEOUT is followed by a SEND for every segment that was out. WINDOW=1 still works; 8 is faster than 4.
