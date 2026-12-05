@@ -188,9 +188,9 @@ def inWindow(x, base, n):
     space. Comparing sequence numbers with < instead gives the right answer
     only while the space is large enough never to wrap.
     """
-    
-    
-    raise NotImplementedError
+    # Count forward from base in the sequence number space
+    distance = (x - base) % space()
+    return distance < n
 
 
 def windowLimit(protocol):
@@ -200,7 +200,10 @@ def windowLimit(protocol):
     and the other needs half of it. Work out which, and why, before you write
     this: the reason is a question you will be asked.
     """
-    raise NotImplementedError
+    if protocol == "gbn":
+        return space() - 1
+    # Selective Repeat uses at most half the sequence number space
+    return space() // 2
 
 
 # --- GIVEN WINDOW CHECK - do not modify ---
