@@ -18,6 +18,7 @@ import config
 import segment
 from segment import RDTSegment, RdtBuffer
 
+MAX_RETRIES=10 #how long before we decide the receiver is gone
 
 class Sender:
     """One direction of a connection, from the application into the channel.
@@ -93,6 +94,20 @@ class Sender:
         #current usable window: min(WINDOW, receiver's rcvWin). protected by self.lock
         self.window=config.WINDOW 
 
+        #the FIN's number (None until we send it)
+        self.fin_index=None
+
+        #a flag which turns on when the receiver acknowledges the FIN, so we can close the connection
+        self.fin_acked=threading.Event() 
+
+        #why the transfer failed (None if it doesn't)
+        self.failed=None
+
+        #how many timeouts since we last heard from the receiver
+        self.timeouts_in_a_row=0
+
+
+
     def start(self):
         """Start the network thread.
 
@@ -122,15 +137,28 @@ class Sender:
                     return
 
                 ack = None
+                fin_ack=None #set if the receiver replied to our FIN
                 if data is not None and RDTSegment.validate(data) is None:
                     received = RDTSegment.unpack(data)
-                    if received.flags == segment.FLAG_ACK:
+                    if received.flags == segment.FLAG_ACK: #normal ack (flags 0X1)
                         ack = received
+                    elif received.flags == segment.FLAG_ACK | segment.FLAG_FIN:  #FIN|ACK (flags 0x3):receiver's reply to our FIN
+                        fin_ack=received
 
                 with self.lock:
                     with self.buffer.cv:
                         base = self.buffer.base
                         next_seq = self.buffer.next
+
+                #any reply means the receiver is still alive, so reset the timeout counter
+                if ack is not None or fin_ack is not None:
+                    self.timeouts_in_a_row=0
+
+                #FIN|ACK: tell close() that our FIN got through
+                if fin_ack is not None:
+                    segment.traceRecv(fin_ack, base, next_seq, self.window)
+                    if self.fin_index is not None and fin_ack.ackNum == segment.mask(self.fin_index):
+                        self.fin_acked.set() #tell close() that the FIN was acknowledged
 
                     # Go Back N's are cumulative - "ACK n" means every segment up to n arrived
                     if ack is not None: #if we received an ACK, mark the corresponding segment as acknowledged and update the deadline if necessary
@@ -161,6 +189,14 @@ class Sender:
 
 
                     if self.deadline is None or time.monotonic() < self.deadline:
+                        continue
+
+                    #too many timeouts in a row with no reply: the receiver is gone
+                    self.timeouts_in_a_row+=1
+                    if self.timeouts_in_a_row>MAX_RETRIES:
+                        self.failed="receiver is gone"
+                        self.deadline=None
+                        self.buffer.close() #wake send() if it's stuck waiting for room, so it returns False and we exit
                         continue
 
                     #resend every segment we're still waiting on with the oldest first
@@ -236,7 +272,34 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
-        raise NotImplementedError
+
+        #wait until all the data has been ACKed
+        while self.buffer.outstanding() > 0 and self.failed is None:
+            time.sleep(0.01)
+        if self.failed is not None:
+            return False #if the transfer failed, return False
+
+        #build the FIN
+        with self.buffer.cv:
+            fin_index=self.buffer.next #the FIN's sequence number is the next one after the last data segment
+        with self.lock:
+            self.fin_index=fin_index
+        fin=RDTSegment(seqNum=segment.mask(fin_index), flags=segment.FLAG_FIN)
+
+        #send the FIN, fait for the reply, respond if needed
+        for attempt in range(MAX_RETRIES):
+            if attempt > 0: 
+                segment.traceTimeout(segment.mask(fin_index), fin_index, fin_index + 1) #trace the timeout for the FIN
+            self.sock.sendto(fin.pack(), self.channelAddr) #send the FIN to the receiver
+            segment.traceSend(fin, fin_index, fin_index + 1, self.window) #trace the FIN being sent
+            if self.fin_acked.wait(config.RTO_INIT): #wait for the receiver to acknowledge the FIN, with a timeout
+                return True #if the FIN was acknowledged, return True
+
+        self.failed="FIN not acknowledged" #if the FIN was not acknowledged after MAX_RETRIES, return False
+        return False
+
+        
+        
 
 
 # ============================================================================
