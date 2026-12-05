@@ -30,7 +30,7 @@ class Sender:
 
         Locks:
       - self.buffer.cv (the buffer's Condition) protects slots, base and next
-      - self.lock protects self.deadline and self.window. Both threads read and change them
+      - self.lock protects self.deadline, self.window, self.fin_index and self.timeouts_in_a_row
       - send() calls putNext before taking self.lock, so the network thread
         can still process ACKs while send() waits for room
     """
@@ -150,13 +150,13 @@ class Sender:
                         base = self.buffer.base
                         next_seq = self.buffer.next
 
-                #any reply means the receiver is still alive, so reset the timeout counter
-                if ack is not None or fin_ack is not None:
-                    self.timeouts_in_a_row=0
+                    #any reply means the receiver is still alive, so reset the timeout counter
+                    if ack is not None or fin_ack is not None:
+                        self.timeouts_in_a_row=0
 
-                #FIN|ACK: tell close() that our FIN got through
-                if fin_ack is not None:
-                    segment.traceRecv(fin_ack, base, next_seq, self.window)
+                    #FIN|ACK: tell close() that our FIN got through
+                    if fin_ack is not None:
+                        segment.traceRecv(fin_ack, base, next_seq, self.window)
                     if self.fin_index is not None and fin_ack.ackNum == segment.mask(self.fin_index):
                         self.fin_acked.set() #tell close() that the FIN was acknowledged
 
@@ -289,9 +289,9 @@ class Sender:
         #send the FIN, fait for the reply, respond if needed
         for attempt in range(MAX_RETRIES):
             if attempt > 0: 
-                segment.traceTimeout(segment.mask(fin_index), fin_index, fin_index + 1) #trace the timeout for the FIN
+                segment.traceTimeout(segment.mask(fin_index), fin_index, fin_index) #trace the timeout for the FIN
             self.sock.sendto(fin.pack(), self.channelAddr) #send the FIN to the receiver
-            segment.traceSend(fin, fin_index, fin_index + 1, self.window) #trace the FIN being sent
+            segment.traceSend(fin, fin_index, fin_index, self.window) #trace the FIN being sent
             if self.fin_acked.wait(config.RTO_INIT): #wait for the receiver to acknowledge the FIN, with a timeout
                 return True #if the FIN was acknowledged, return True
 
