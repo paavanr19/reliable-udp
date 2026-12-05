@@ -1,5 +1,4 @@
-# Name: <Paavan Randhawa> (<301614138>), 
-# <partner> (<their number>)
+# Name: <Paavan Randhawa> (<301614138>), <Yongxi Yang> (<301576062>), <Samantha Gan> (<301614044>)
 """The sending half of the protocol: Go-Back-N and Selective Repeat.
 
 Stop-and-wait is Go-Back-N with a window of one, so build task 1 in a way that
@@ -64,6 +63,9 @@ class Sender:
         and it does not change; measuring the path is the bonus.
         """
 
+        if protocol == "sr": #safeguard against running selective repeat before task 5 is implemented
+            raise NotImplementedError("Selective Repeat is task 5")
+
         #buffer which stores outgoing segments that have been transmitted but haven't been acknowledged yet
         self.buffer=RdtBuffer(config.WINDOW) 
 
@@ -121,36 +123,50 @@ class Sender:
                         base = self.buffer.base
                         next_seq = self.buffer.next
 
-                    # Handle a matching ACK before checking the timer
-                    if ack is not None:
+                    # Go Back N's are cumulative - "ACK n" means every segment up to n arrived
+                    if ack is not None: #if we received an ACK, mark the corresponding segment as acknowledged and update the deadline if necessary
                         segment.traceRecv(ack, base, next_seq, config.WINDOW)
-                        if (
-                            self.deadline is not None
-                            and base < next_seq
-                            and ack.ackNum == segment.mask(base)
-                        ):
-                            if self.buffer.markAcked(base):
+
+                        #check how many places past base this ACK is
+                        offset=(ack.ackNum - segment.mask(base)) % segment.space()
+
+                        #check if the ACK is for a segment we're still waiting for
+                        if offset < next_seq - base:
+                            #mark everything from base up to the ACK as received
+                            for i in range(base, base + offset + 1):
+                                self.buffer.markAcked(i)
+
+                            #if we're still waiting on some, restart the timer
+                            if self.buffer.outstanding()>0:
+                                self.deadline = time.monotonic() + config.RTO_INIT
+                            else: #if we're not waiting on any, stop the timer
                                 self.deadline = None
+
+                            #base changed after we updated the buffer, so we need to update it
+                            with self.buffer.cv:
+                                base = self.buffer.base
+                                next_seq = self.buffer.next
+
 
                     if self.deadline is None or time.monotonic() < self.deadline:
                         continue
 
-                    # Retrieve the original segment without removing it
-                    pending = self.buffer.get(base)
-                    if pending is None:
-                        self.deadline = None
-                        continue
+                    #resend every segment we're still waiting on with the oldest first
+                    segment.traceTimeout(segment.mask(base),base,next_seq) #trace the timeout for the oldest unACKed segment
+                    for i in range(base,next_seq):
+                        pending=self.buffer.get(i)
+                        if pending is None: #if the segment has already been acknowledged, skip it
+                            continue
+                        try: #send the segment to the receiver
+                            self.sock.sendto(pending.pack(),self.channelAddr)
+                        except OSError: #if the socket is closed, stop the network thread and close the buffer
+                            self.deadline=None
+                            self.buffer.close()
+                            return
+                        segment.traceSend(pending,base,next_seq,config.WINDOW) #trace the segment being sent
 
-                    segment.traceTimeout(pending.seqNum, base, next_seq)
-                    try:
-                        self.sock.sendto(pending.pack(), self.channelAddr)
-                    except OSError:
-                        self.deadline = None
-                        self.buffer.close()
-                        return
-
-                    segment.traceSend(pending, base, next_seq, config.WINDOW)
-                    self.deadline = time.monotonic() + config.RTO_INIT
+                    #start a fresh timer after resending
+                    self.deadline=time.monotonic()+config.RTO_INIT
 
         threading.Thread(target=network_loop, daemon=True).start()
 
@@ -177,6 +193,7 @@ class Sender:
         data = data_segment.pack()
 
         with self.lock:
+            #transmit the segment
             self.sock.sendto(data, self.channelAddr)
 
             with self.buffer.cv:
@@ -184,7 +201,12 @@ class Sender:
                 next_seq = self.buffer.next
 
             segment.traceSend(data_segment, base, next_seq, config.WINDOW)
-            self.deadline = time.monotonic() + config.RTO_INIT
+
+            #go back n uses a single timer for the oldest unACKed segment (base)
+            #if a timer is already running, it's timing an older segment, so don't reset it
+            #the network thread restarts or stops the timer when acks arrive
+            if self.deadline is None:  #if no timer is outstanding, start one for the oldest unACKed segment (base
+                self.deadline = time.monotonic() + config.RTO_INIT
 
         return True
 
