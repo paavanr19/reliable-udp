@@ -33,3 +33,18 @@
 - **Locks:** `self.lock` also protects `fin_index` and `timeouts_in_a_row`.
 - **Needs from receiver (Samantha):** answer FIN with FIN|ACK (ackNum = FIN's seq), `buf.close()`, and linger ~2×RTO in waitClosed() answering repeated FINs.
 - **Tested** (with a temporary receiver stand-in): all 6 profiles identical, exit 0; lost FIN is resent; killing the receiver makes the sender exit 1 in 1.6 s.
+
+
+## Task 5 — Selective Repeat sender
+
+- **SR vs GBN in the sender:**
+  - ACK n means only segment n arrived (GBN: everything up to n).
+  - One timer per segment, stored in `seg.deadline` (GBN: one `self.deadline` for the oldest).
+  - On a timeout, resend only the expired segment(s) (GBN: the whole window).
+- **send():** SR sets `data_segment.deadline = now + RTO` for every segment; GBN only starts its single timer if none is running.
+- **ACK handling (SR):** if `inWindow(ackNum, mask(base), next - base)`, the segment is `base + offset`. Stop its timer (`deadline = None`) and `markAcked` it; base slides only when the oldest is ACKed, possibly several places at once.
+- **Timeouts (SR):** each loop pass, collect every unACKed segment whose deadline has passed, log TIMEOUT for each, resend it, and restart only its timer. The `timeouts_in_a_row` counter goes up once per pass that had expiries, so a dead receiver is still detected after MAX_RETRIES.
+- **Wraparound:** base and next are never reduced; `mask()` is applied only when building a segment. Every "is this in my window?" check (both protocols) now uses `segment.inWindow()` instead of `<`.
+- **Window size:** the buffer and `self.window` use `segment.checkWindow(protocol)`, which stops the program if WINDOW is too big. GBN allows up to 2^k − 1; SR allows only 2^(k−1) (half the space). With SEQ_BITS=3 and WINDOW=5, after delivering 0–4 the SR receiver can't tell old segment 0 from new segment 8 (both are "0"); halving the window removes that overlap.
+- **Bug fix in segment.py `getNext()`:** it used to wait for `next - base > 0` (anything in the buffer). Under SR, segment 1 can arrive before 0, so getNext returned the empty slot 0 (None) and the app thought the file had ended. It now waits until `slots[base]` is filled. GBN wasn't affected because its segments always arrive in order.
+- **Tested** (with temporary stand-ins for inWindow/windowLimit and the SR receiver): SR on loss and hostile identical, exit 0, 257 sends vs 549 for GBN on the
