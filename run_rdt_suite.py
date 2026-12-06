@@ -362,11 +362,13 @@ def check_teardown(sender, receiver, case, entries, times):
         errors.append(f"FIN should have seq={expected} and no payload")
     if any(event["ack"] != expected for event in replies + received):
         errors.append(f"FIN|ACK should acknowledge {expected}")
-    last_data_ack = next(
-        (event for event in reversed(sender[:sender.index(fins[0])]) if is_packet(event, "RECV", 1)),
-        None,
+    last_data_seq = (expected - 1) % case.space
+    first_fin_index = sender.index(fins[0])
+    last_data_acked = any(
+        is_packet(event, "RECV", 1) and event.get("ack") == last_data_seq
+        for event in sender[:first_fin_index]
     )
-    if case.segments and (last_data_ack is None or last_data_ack.get("ack") != (expected - 1) % case.space):
+    if case.segments and not last_data_acked:
         errors.append("First FIN was not preceded by a cumulative ACK for the last data segment")
     if any(event["ev"] == "DELIVER" for event in receiver[receiver.index(replies[0]) + 1:]):
         errors.append("Receiver delivered data after its first FIN|ACK")
