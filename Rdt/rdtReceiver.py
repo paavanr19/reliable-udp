@@ -1,4 +1,4 @@
-# Name: <your full name> (<your student number>), <partner> (<their number>)
+# Names: Paavan Randhawa (301614138), Yongxi Yang (301576062), Samantha Gan (301614044)
 """The receiving half of the protocol: Go-Back-N and Selective Repeat.
 
 Go-Back-N keeps a receive window of one and buffers nothing. Selective Repeat
@@ -27,6 +27,17 @@ class Receiver:
     Two threads. The network thread you start in start() owns the socket and
     decides what to do with each arriving segment; the application thread calls
     receive() and blocks until there is something in order to hand it.
+
+    Which lock protects what:
+      * self.buf.cv (the buffer's Condition) protects slots, base and next.
+        We never touch those directly; every access goes through a buffer
+        method, which takes the Condition for us.
+      * No second lock is needed, because no variable is written by both
+        threads:
+          - network thread only: the socket, finSeen and lingerUntil
+          - application thread only: self.delivered
+        waitClosed() runs on the main thread and only READS finSeen and
+        lingerUntil (single assignments, which are atomic in Python).
     """
 
     def __init__(self, sock, channelAddr, protocol):
@@ -50,9 +61,6 @@ class Receiver:
         config.WINDOW until task 5 and segment.checkWindow(protocol) afterward.
         Go-Back-N never needs it: its receive window is one segment.
         """
-        if protocol == "sr":
-            raise NotImplementedError("Selective Repeat is in task 5")
-
         self.sock = sock                  # UDP socket, already registered with the channel
         self.channelAddr = channelAddr    # where every ACK is sent
         self.protocol = protocol          # "gbn" or "sr"
@@ -61,13 +69,33 @@ class Receiver:
         # read yet. Its free space is the rcvWin we advertise.
         self.buf = RdtBuffer(config.RCV_BUF)
 
-        # Receive-window width, only used by Selective Repeat (task 5).
-        self.window = config.WINDOW
+        # Receive-window width N. checkWindow refuses to run (exits) when
+        # config.WINDOW is too wide for the sequence space. Only Selective
+        # Repeat uses N; Go-Back-N's receive window is always one.
+        self.window = segment.checkWindow(protocol)
 
         # Logical index of the next segment receive() hands to the
         # application. Only the application thread reads or writes it. It is
         # used for the DELIVER trace, which must show unwrapped indices.
         self.delivered = 0
+
+        # Task 4 (teardown). finSeen turns True when a valid FIN has been
+        # answered. lingerUntil is the time before which we must keep
+        # answering FINs: it is pushed forward every time a FIN arrives.
+        # Only the network thread writes these two.
+        self.finSeen = False
+        self.lingerUntil = 0.0
+
+        # How long to linger after the most recent FIN (like TCP's TIME_WAIT).
+        # The sender retransmits its FIN once per RTO, but each lost FIN or
+        # FIN|ACK adds another RTO to the gap before the next FIN reaches us.
+        # We first tried 2 * RTO (0.3 s): on the hostile profile a corrupted
+        # FIN|ACK followed by one dropped FIN left a gap of ~0.34 s, we had
+        # already exited, and the sender gave up with "FIN not acknowledged".
+        # 8 * RTO (1.2 s) survives seven lost FINs in a row, and every FIN that
+        # does arrive restarts the clock. It is capped at 2 s so the wait is
+        # always bounded.
+        self.linger = min(8 * config.RTO_INIT, 2.0)
 
     def start(self):
         """Start the network thread.
@@ -94,8 +122,12 @@ class Receiver:
                       frops bad ones, and passes valid segments to _handleGbn()
     - _handleGbn(): applies Go-Back-N-Rules from task 2. accepts expected segement and ACKS it
                     anything else is dropped and the last good segment is ACKed again
+    - _handleSr(): Selective Repeat rules from task 5. ACKs each segment individually,
+                   buffers out-of-order ones, and re-ACKs ones already delivered
+    - _handleFin(): task 4. answers a FIN with FIN|ACK and closes the buffer
     - _sendAck(): builds one ACK (ACK flag, mask() number and rcvWin), logs it, and sends
                   to channel.
+    - _sendFinAck(): builds and sends the FIN|ACK that answers a FIN
     '''
 
     def _networkLoop(self): #passes segments to _handleGbn
@@ -125,14 +157,19 @@ class Receiver:
 
             seg = RDTSegment.unpack(data)
 
-            # 2. Only data segments are handled here. A receiver never
-            #    receives ACKs, and FIN handling is task 4.
-            if seg.isAck or seg.isFin:
+            # 2. A receiver never receives ACKs (data only flows one way).
+            if seg.isAck:
                 continue
 
-            self._handleGbn(seg)
+            # 3. Hand the segment to the right set of rules.
+            if seg.isFin:
+                self._handleFin(seg)
+            elif self.protocol == "sr":
+                self._handleSr(seg)
+            else:
+                self._handleGbn(seg)
 
-    def _handleGbn(self, seg): # What happens to a valid segment
+    def _handleGbn(self, seg):
         """Go-Back-N receiver rules (a window of 1 in task 1 is the same thing).
 
         Accept only the segment we expect next (rcvBase). Anything else is
@@ -145,14 +182,16 @@ class Receiver:
         # Sequence numbers on the wire are reduced into the sequence space,
         # so compare against mask(rcvBase), never against rcvBase itself.
         if seg.seqNum == segment.mask(rcvBase):
-            # The expected segment. putSeqNum returns False only if buffer is full because the application is reading slowly; then
-            # we must not accept it, and fall through to re-acknowledge.
+            # The expected segment. putSeqNum returns False only if the buffer
+            # is full because the application is reading slowly; then we must
+            # not accept it, and fall through to re-acknowledge.
             if self.buf.putSeqNum(seg, rcvBase):
                 rcvBase += 1
                 self._sendAck(rcvBase - 1)
                 return
 
-        # Not the expected segment (a duplicate, or one that arrived out of order), or no room for it. Discard
+        # Not the expected segment (a duplicate, or one that arrived out of
+        # order), or no room for it. Discard the payload.
         segment.traceDrop(seg.seqNum, "window")
 
         # Re-acknowledge the last in-order segment. If nothing has been
@@ -161,7 +200,85 @@ class Receiver:
         if rcvBase > 0:
             self._sendAck(rcvBase - 1)
 
-    def _sendAck(self, index): # sent to 2 places
+    def _handleSr(self, seg):
+        """Selective Repeat receiver rules (task 5).
+
+        Three cases, sorted by where the segment's number falls relative to
+        rcvBase (the lowest index not yet received). Both range tests go
+        through segment.inWindow, which compares by distance so they stay
+        correct after the sequence numbers wrap.
+
+          1. inside [rcvBase, rcvBase + N): new data. Store it at its own
+             index and ACK that one segment individually.
+          2. inside [rcvBase - N, rcvBase): already delivered, so its ACK was
+             lost. ACK it again and discard the payload (DROP reason=dup).
+             Leaving this out is the classic Selective Repeat deadlock.
+          3. anything else: discard and send nothing.
+        """
+        rcvBase = self.buf.firstEmpty()
+        segment.traceRecv(seg, rcvBase, rcvBase, self.buf.freeSlots())
+        space = segment.space()
+
+        # Case 1: the segment is inside the receive window.
+        if segment.inWindow(seg.seqNum, segment.mask(rcvBase), self.window):
+            # Turn the wire number back into the logical index. The distance
+            # ahead of rcvBase is (seq - mask(rcvBase)) mod space, and it is
+            # added to the unwrapped rcvBase.
+            index = rcvBase + (seg.seqNum - segment.mask(rcvBase)) % space
+            if self.buf.putSeqNum(seg, index):
+                self._sendAck(index)
+                return
+            # putSeqNum refused. Either that slot already holds this segment
+            # (a duplicate of one we buffered out of order): ACK it again.
+            if self.buf.get(index) is not None:
+                segment.traceDrop(seg.seqNum, "dup")
+                self._sendAck(index)
+                return
+            # ... or there is no room (the application is slow). Do NOT ACK
+            # it, or the sender would think it arrived. Re-ACK the last
+            # in-order segment so the sender learns our current rcvWin.
+            segment.traceDrop(seg.seqNum, "window")
+            if rcvBase > 0:
+                self._sendAck(rcvBase - 1)
+            return
+
+        # Case 2: already delivered. mask(rcvBase - N) is the wire number N
+        # places below rcvBase; mask() also handles a negative index.
+        if segment.inWindow(seg.seqNum, segment.mask(rcvBase - self.window), self.window):
+            index = rcvBase - (segment.mask(rcvBase) - seg.seqNum) % space
+            segment.traceDrop(seg.seqNum, "dup")
+            self._sendAck(index)
+            return
+
+        # Case 3: neither. Discard, send nothing.
+        segment.traceDrop(seg.seqNum, "window")
+
+    def _handleFin(self, seg):
+        """Task 4: answer a FIN with FIN|ACK and end the stream.
+
+        The FIN's seqNum is the index just after the last data segment, so it
+        is only genuine once every data segment has arrived, i.e. when it
+        equals mask(rcvBase). A FIN that arrives before that is ignored.
+
+        A repeated FIN (our FIN|ACK was lost) is answered again, and every FIN
+        pushes the linger deadline forward, which is what waitClosed() waits on.
+        """
+        rcvBase = self.buf.firstEmpty()
+        segment.traceRecv(seg, rcvBase, rcvBase, self.buf.freeSlots())
+
+        if seg.seqNum != segment.mask(rcvBase):
+            segment.traceDrop(seg.seqNum, "window")   # FIN ahead of the data
+            return
+
+        self.lingerUntil = time.monotonic() + self.linger
+        self._sendFinAck(seg.seqNum)
+        if not self.finSeen:
+            self.finSeen = True
+            # No more segments are coming. receive() will hand over whatever is
+            # still buffered, then return None, which ends the application.
+            self.buf.close()
+
+    def _sendAck(self, index):
         """Acknowledge logical index `index`, advertising our free space."""
         ack = RDTSegment(ackNum=segment.mask(index), flags=segment.FLAG_ACK,
                          rcvWin=self.buf.freeSlots())
@@ -172,6 +289,16 @@ class Receiver:
         except OSError:
             pass                    # socket closed during shutdown
 
+    def _sendFinAck(self, finSeq):
+        """Send FIN|ACK whose ackNum is the FIN's own sequence number."""
+        reply = RDTSegment(ackNum=finSeq, flags=segment.FLAG_ACK | segment.FLAG_FIN,
+                           rcvWin=self.buf.freeSlots())
+        rcvBase = self.buf.firstEmpty()
+        segment.traceSend(reply, rcvBase, rcvBase, reply.rcvWin)
+        try:
+            self.sock.sendto(reply.pack(), self.channelAddr)
+        except OSError:
+            pass                    # socket closed during shutdown
 
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
@@ -181,7 +308,8 @@ class Receiver:
         however many times it arrives.
         """
         # getNext() blocks until the segment at base is present, removes it,
-        # and returns None only after the buffer has been closed (task 4).
+        # and returns None only after the buffer has been closed (by a FIN)
+        # and nothing is left to hand over.
         seg = self.buf.getNext()
         if seg is None:
             return None
@@ -198,9 +326,15 @@ class Receiver:
         left to answer. Wait a bounded time, answer any further FIN, and only
         then return.
         """
-        # Task 4. Until then main() never calls this: receive() only returns
-        # None after a FIN closes the buffer.
-        raise NotImplementedError
+        # The network thread keeps running while we sleep here, answering any
+        # repeated FIN and pushing lingerUntil forward each time. We return
+        # once a full linger period has passed with no new FIN. This is the
+        # same idea as TCP's TIME_WAIT. Without a FIN there was no clean close.
+        if not self.finSeen:
+            return False
+        while time.monotonic() < self.lingerUntil:
+            time.sleep(0.02)
+        return True
 
 
 # ============================================================================

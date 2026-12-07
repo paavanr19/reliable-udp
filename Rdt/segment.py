@@ -355,8 +355,9 @@ class RdtBuffer:
 
 
         with self.cv: #acquire the condition lock
-            self.cv.wait_for(lambda: self.next - self.base > 0 or self.closed, timeout) #wait until a segment is available, the buffer is closed or if 'timeout' seconds have passed
-            if self.next-self.base==0: #if there aren't any segments available return None (empty buffer)
+            #wait until the segment AT BASE has arrived (not just anything), the buffer is closed, or timeout
+            self.cv.wait_for(lambda: self.slots[self.base % self.size] is not None or self.closed, timeout)
+            if self.slots[self.base % self.size] is None: #closed or timed out with nothing at base
                 return None
             segment=self.slots[self.base%self.size] 
             self.slots[self.base%self.size]=None #free up the segment's slot
