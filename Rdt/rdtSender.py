@@ -324,8 +324,12 @@ class Sender:
             self.fin_index=fin_index
         fin=RDTSegment(seqNum=segment.mask(fin_index), flags=segment.FLAG_FIN)
 
+        #the receiver holds its FIN|ACK until its application has drained the
+        #receive buffer, which can take RCV_BUF * (time per segment); allow for it
+        fin_attempts = MAX_RETRIES + int(config.RCV_BUF * config.PERSIST / config.RTO_INIT) + 1
+
         #send the FIN, fait for the reply, respond if needed
-        for attempt in range(MAX_RETRIES):
+        for attempt in range(fin_attempts):
             if attempt > 0: 
                 segment.traceTimeout(segment.mask(fin_index), fin_index, fin_index) #trace the timeout for the FIN
             self.sock.sendto(fin.pack(), self.channelAddr) #send the FIN to the receiver

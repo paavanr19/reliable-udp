@@ -29,15 +29,10 @@ class Receiver:
     receive() and blocks until there is something in order to hand it.
 
     Which lock protects what:
-      * self.buf.cv (the buffer's Condition) protects slots, base and next.
-        We never touch those directly; every access goes through a buffer
-        method, which takes the Condition for us.
-      * No second lock is needed, because no variable is written by both
-        threads:
-          - network thread only: the socket, finSeen and lingerUntil
-          - application thread only: self.delivered
-        waitClosed() runs on the main thread and only READS finSeen and
-        lingerUntil (single assignments, which are atomic in Python).
+      * self.buf.cv protects the buffer and the number of segments delivered.
+        Only the application thread advances that count, after logging DELIVER.
+      * The network thread owns the socket and writes finIndex, finSeen and
+        lingerUntil. The main thread reads finSeen and lingerUntil in waitClosed().
     """
 
     def __init__(self, sock, channelAddr, protocol):
@@ -75,13 +70,20 @@ class Receiver:
         self.window = segment.checkWindow(protocol)
 
         # Logical index of the next segment receive() hands to the
-        # application. Only the application thread reads or writes it. It is
-        # used for the DELIVER trace, which must show unwrapped indices.
+        # application. Only the application thread writes it, under buf.cv; the
+        # network thread reads it (under buf.cv) to see when delivery is done.
+        # It is also used for the DELIVER trace, which shows unwrapped indices.
         self.delivered = 0
 
-        # Task 4 (teardown). finSeen turns True when a valid FIN has been
-        # answered. lingerUntil is the time before which we must keep
-        # answering FINs: it is pushed forward every time a FIN arrives.
+        # Task 4. Logical index where the stream ends, set when a valid FIN
+        # arrives (None until then). The FIN|ACK is held back until the
+        # application has delivered every segment below it, so nothing is
+        # delivered after the FIN|ACK. Only the network thread writes it.
+        self.finIndex = None
+
+        # Task 4 (teardown). finSeen turns True when the first FIN|ACK has been
+        # sent. lingerUntil is the time before which we must keep answering
+        # FINs: it is pushed forward every time we answer one.
         # Only the network thread writes these two.
         self.finSeen = False
         self.lingerUntil = 0.0
@@ -133,6 +135,8 @@ class Receiver:
     def _networkLoop(self): #passes segments to _handleGbn
         """Read, validate and handle datagrams until the socket is closed."""
         while True:
+            if self.finIndex is not None and not self.finSeen:
+                self._sendFinAck(segment.mask(self.finIndex))
             try:
                 data, _addr = self.sock.recvfrom(65535)
             except socket.timeout:
@@ -164,6 +168,8 @@ class Receiver:
             # 3. Hand the segment to the right set of rules.
             if seg.isFin:
                 self._handleFin(seg)
+            elif self.finIndex is not None:
+                continue            # the stream has ended: ignore stray data
             elif self.protocol == "sr":
                 self._handleSr(seg)
             else:
@@ -254,29 +260,30 @@ class Receiver:
         segment.traceDrop(seg.seqNum, "window")
 
     def _handleFin(self, seg):
-        """Task 4: answer a FIN with FIN|ACK and end the stream.
+        """Task 4: accept a FIN and answer it once delivery has finished.
 
         The FIN's seqNum is the index just after the last data segment, so it
         is only genuine once every data segment has arrived, i.e. when it
         equals mask(rcvBase). A FIN that arrives before that is ignored.
 
-        A repeated FIN (our FIN|ACK was lost) is answered again, and every FIN
-        pushes the linger deadline forward, which is what waitClosed() waits on.
+        We remember where the stream ends (finIndex) and ask _sendFinAck to
+        reply. It only does so once the application has delivered everything
+        below finIndex, so a slow application never delivers after the FIN|ACK.
+        A repeated FIN is simply passed on again, which is what re-sends a lost
+        FIN|ACK.
         """
         rcvBase = self.buf.firstEmpty()
         segment.traceRecv(seg, rcvBase, rcvBase, self.buf.freeSlots())
 
-        if seg.seqNum != segment.mask(rcvBase):
-            segment.traceDrop(seg.seqNum, "window")   # FIN ahead of the data
+        if self.finIndex is None:
+            if seg.seqNum != segment.mask(rcvBase):
+                segment.traceDrop(seg.seqNum, "window")   # FIN ahead of the data
+                return
+            self.finIndex = rcvBase
+        elif seg.seqNum != segment.mask(self.finIndex):
+            segment.traceDrop(seg.seqNum, "window")
             return
-
-        self.lingerUntil = time.monotonic() + self.linger
         self._sendFinAck(seg.seqNum)
-        if not self.finSeen:
-            self.finSeen = True
-            # No more segments are coming. receive() will hand over whatever is
-            # still buffered, then return None, which ends the application.
-            self.buf.close()
 
     def _sendAck(self, index):
         """Acknowledge logical index `index`, advertising our free space."""
@@ -290,7 +297,15 @@ class Receiver:
             pass                    # socket closed during shutdown
 
     def _sendFinAck(self, finSeq):
-        """Send FIN|ACK whose ackNum is the FIN's own sequence number."""
+        """Send FIN|ACK whose ackNum is the FIN's own sequence number.
+
+        Does nothing until the application has delivered every segment below
+        finIndex. After each reply the linger clock restarts, and the first
+        reply closes the buffer so receive() can return None.
+        """
+        with self.buf.cv:
+            if self.delivered < self.finIndex:
+                return              # still draining the buffer: not yet
         reply = RDTSegment(ackNum=finSeq, flags=segment.FLAG_ACK | segment.FLAG_FIN,
                            rcvWin=self.buf.freeSlots())
         rcvBase = self.buf.firstEmpty()
@@ -298,7 +313,12 @@ class Receiver:
         try:
             self.sock.sendto(reply.pack(), self.channelAddr)
         except OSError:
-            pass                    # socket closed during shutdown
+            return                  # socket closed during shutdown
+        self.lingerUntil = time.monotonic() + self.linger
+        if not self.finSeen:
+            self.finSeen = True
+            # Everything has been delivered and no more segments are coming.
+            self.buf.close()
 
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
@@ -314,7 +334,8 @@ class Receiver:
         if seg is None:
             return None
         segment.traceDeliver(self.delivered, seg.length)
-        self.delivered += 1
+        with self.buf.cv:
+            self.delivered += 1     # the network thread reads this under buf.cv
         return seg.payload
 
     def waitClosed(self):
