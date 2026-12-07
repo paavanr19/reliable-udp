@@ -29,10 +29,15 @@ class Receiver:
     receive() and blocks until there is something in order to hand it.
 
     Which lock protects what:
-      * self.buf.cv protects the buffer and the number of segments delivered.
-        Only the application thread advances that count, after logging DELIVER.
-      * The network thread owns the socket and writes finIndex, finSeen and
-        lingerUntil. The main thread reads finSeen and lingerUntil in waitClosed().
+      * self.buf.cv (the buffer's Condition) protects slots, base and next.
+        We never touch those directly; every access goes through a buffer
+        method, which takes the Condition for us.
+      * No second lock is needed, because no variable is written by both
+        threads:
+          - network thread only: the socket, finSeen and lingerUntil
+          - application thread only: self.delivered
+        waitClosed() runs on the main thread and only READS finSeen and
+        lingerUntil (single assignments, which are atomic in Python).
     """
 
     def __init__(self, sock, channelAddr, protocol):
@@ -69,13 +74,15 @@ class Receiver:
         # Repeat uses N; Go-Back-N's receive window is always one.
         self.window = segment.checkWindow(protocol)
 
-        # Logical index of the next segment to deliver. The network thread
-        # reads it to know when the application has drained the buffer.
+        # Logical index of the next segment receive() hands to the
+        # application. Only the application thread reads or writes it. It is
+        # used for the DELIVER trace, which must show unwrapped indices.
         self.delivered = 0
 
-        # Record the logical end of the stream as soon as a valid FIN arrives.
-        # The close is acknowledged only after all data has been delivered.
-        self.finIndex = None
+        # Task 4 (teardown). finSeen turns True when a valid FIN has been
+        # answered. lingerUntil is the time before which we must keep
+        # answering FINs: it is pushed forward every time a FIN arrives.
+        # Only the network thread writes these two.
         self.finSeen = False
         self.lingerUntil = 0.0
 
@@ -126,9 +133,6 @@ class Receiver:
     def _networkLoop(self): #passes segments to _handleGbn
         """Read, validate and handle datagrams until the socket is closed."""
         while True:
-            if self.finIndex is not None and not self.finSeen:
-                self._sendFinAck(segment.mask(self.finIndex))
-
             try:
                 data, _addr = self.sock.recvfrom(65535)
             except socket.timeout:
@@ -160,8 +164,6 @@ class Receiver:
             # 3. Hand the segment to the right set of rules.
             if seg.isFin:
                 self._handleFin(seg)
-            elif self.finIndex is not None:
-                continue  # The FIN already established the end of the stream.
             elif self.protocol == "sr":
                 self._handleSr(seg)
             else:
@@ -252,25 +254,29 @@ class Receiver:
         segment.traceDrop(seg.seqNum, "window")
 
     def _handleFin(self, seg):
-        """Record the end of the stream once all data has arrived.
+        """Task 4: answer a FIN with FIN|ACK and end the stream.
 
         The FIN's seqNum is the index just after the last data segment, so it
         is only genuine once every data segment has arrived, i.e. when it
         equals mask(rcvBase). A FIN that arrives before that is ignored.
 
-        Reply once the application has delivered every buffered segment. Reply
-        again to a repeated FIN during the linger period.
+        A repeated FIN (our FIN|ACK was lost) is answered again, and every FIN
+        pushes the linger deadline forward, which is what waitClosed() waits on.
         """
         rcvBase = self.buf.firstEmpty()
         segment.traceRecv(seg, rcvBase, rcvBase, self.buf.freeSlots())
 
-        expected = rcvBase if self.finIndex is None else self.finIndex
-        if seg.seqNum != segment.mask(expected):
+        if seg.seqNum != segment.mask(rcvBase):
             segment.traceDrop(seg.seqNum, "window")   # FIN ahead of the data
             return
 
-        self.finIndex = expected
+        self.lingerUntil = time.monotonic() + self.linger
         self._sendFinAck(seg.seqNum)
+        if not self.finSeen:
+            self.finSeen = True
+            # No more segments are coming. receive() will hand over whatever is
+            # still buffered, then return None, which ends the application.
+            self.buf.close()
 
     def _sendAck(self, index):
         """Acknowledge logical index `index`, advertising our free space."""
@@ -284,24 +290,15 @@ class Receiver:
             pass                    # socket closed during shutdown
 
     def _sendFinAck(self, finSeq):
-        """Send FIN|ACK once all data preceding the FIN has been delivered."""
-        with self.buf.cv:
-            if self.delivered < self.finIndex:
-                return
-
+        """Send FIN|ACK whose ackNum is the FIN's own sequence number."""
         reply = RDTSegment(ackNum=finSeq, flags=segment.FLAG_ACK | segment.FLAG_FIN,
                            rcvWin=self.buf.freeSlots())
         rcvBase = self.buf.firstEmpty()
+        segment.traceSend(reply, rcvBase, rcvBase, reply.rcvWin)
         try:
             self.sock.sendto(reply.pack(), self.channelAddr)
         except OSError:
-            return                  # socket closed during shutdown
-
-        segment.traceSend(reply, rcvBase, rcvBase, reply.rcvWin)
-        self.lingerUntil = time.monotonic() + self.linger
-        if not self.finSeen:
-            self.finSeen = True
-            self.buf.close()  # Release receive() so it can return end-of-stream.
+            pass                    # socket closed during shutdown
 
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
@@ -317,8 +314,7 @@ class Receiver:
         if seg is None:
             return None
         segment.traceDeliver(self.delivered, seg.length)
-        with self.buf.cv:
-            self.delivered += 1
+        self.delivered += 1
         return seg.payload
 
     def waitClosed(self):

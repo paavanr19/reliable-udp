@@ -324,11 +324,8 @@ class Sender:
             self.fin_index=fin_index
         fin=RDTSegment(seqNum=segment.mask(fin_index), flags=segment.FLAG_FIN)
 
-        # Allow a persist interval per receive slot for the application to drain
-        # buffered data, in addition to the usual retry budget for network loss.
-        drain_time = config.RCV_BUF * config.PERSIST
-        fin_attempts = MAX_RETRIES + int(drain_time / config.RTO_INIT) + 1
-        for attempt in range(fin_attempts):
+        #send the FIN, fait for the reply, respond if needed
+        for attempt in range(MAX_RETRIES):
             if attempt > 0: 
                 segment.traceTimeout(segment.mask(fin_index), fin_index, fin_index) #trace the timeout for the FIN
             self.sock.sendto(fin.pack(), self.channelAddr) #send the FIN to the receiver
@@ -336,7 +333,7 @@ class Sender:
             if self.fin_acked.wait(config.RTO_INIT): #wait for the receiver to acknowledge the FIN, with a timeout
                 return True #if the FIN was acknowledged, return True
 
-        self.failed = "FIN not acknowledged"
+        self.failed="FIN not acknowledged" #if the FIN was not acknowledged after MAX_RETRIES, return False
         return False
 
         
