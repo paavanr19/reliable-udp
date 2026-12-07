@@ -362,14 +362,20 @@ def check_teardown(sender, receiver, case, entries, times):
         errors.append(f"FIN should have seq={expected} and no payload")
     if any(event["ack"] != expected for event in replies + received):
         errors.append(f"FIN|ACK should acknowledge {expected}")
-    last_data_seq = (expected - 1) % case.space
-    first_fin_index = sender.index(fins[0])
-    last_data_acked = any(
-        is_packet(event, "RECV", 1) and event.get("ack") == last_data_seq
-        for event in sender[:first_fin_index]
-    )
-    if case.segments and not last_data_acked:
-        errors.append("First FIN was not preceded by a cumulative ACK for the last data segment")
+    acknowledged = set()
+    for ack in sender[:sender.index(fins[0])]:
+        if not is_packet(ack, "RECV", 1):
+            continue
+        base = ack["base"]
+        index = base + (ack["ack"] - base) % case.space
+        if index >= ack["next"]:
+            continue
+        if case.protocol == "gbn":
+            acknowledged.update(range(base, index + 1))
+        else:
+            acknowledged.add(index)
+    if any(index not in acknowledged for index in range(case.segments)):
+        errors.append("First FIN was sent before all data segments were acknowledged")
     if any(event["ev"] == "DELIVER" for event in receiver[receiver.index(replies[0]) + 1:]):
         errors.append("Receiver delivered data after its first FIN|ACK")
     # The parent observes the trace and process exit about every 10 ms.
